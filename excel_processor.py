@@ -15,12 +15,12 @@ building / house / street number from each row, and write the enriched file.
 USAGE
 -----
   # From command line:
-  python excel_processor.py --input  addresses.xlsx \
-                             --output output_with_numbers.xlsx \
-                             --sheet  Sheet1           \   # optional (default: first sheet)
-                             --col3   CLIADDLN3_LA     \   # optional (default name)
-                             --col4   CLIADDLN4_LA     \   # optional (default name)
-                             --out-col BUILDING_NUMBER     # optional (default name)
+  python excel_processor.py --input  addresses.xlsx
+                             --output output_with_numbers.xlsx
+                             --sheet  Sheet1            # optional (default: first sheet)
+                             --col3   CLIADDLN3_LA      # optional (default name)
+                             --col4   CLIADDLN4_LA      # optional (default name)
+                             --out-col BUILDING_NUMBER  # optional (default name)
 
   # From Python:
   from excel_processor import process_excel
@@ -42,6 +42,7 @@ REQUIREMENTS
 import sys
 import argparse
 import logging
+import math
 from pathlib import Path
 
 import pandas as pd
@@ -76,10 +77,8 @@ def _safe_str(val) -> str:
     """Convert cell value to string; return empty string for NaN/None."""
     if val is None:
         return ""
-    if isinstance(val, float):
-        import math
-        if math.isnan(val):
-            return ""
+    if isinstance(val, float) and math.isnan(val):
+        return ""
     return str(val).strip()
 
 
@@ -182,17 +181,17 @@ def process_excel(
     # ── Run extraction ────────────────────────────────────────────────────────
     extractor = InternationalBuildingNumberExtractor()
 
+    col3_vals = df[actual_col3].tolist()
+    col4_vals = df[actual_col4].tolist()
+    total = len(df)
+
     results = []
-    for idx, row in df.iterrows():
-        ln3 = _safe_str(row[actual_col3])
-        ln4 = _safe_str(row[actual_col4])
-        res = extractor.extract(ln3, ln4)
-        results.append(res)
+    for i, (v3, v4) in enumerate(zip(col3_vals, col4_vals), start=1):
+        results.append(extractor.extract(_safe_str(v3), _safe_str(v4)))
+        if i % 500 == 0:
+            log.info(f"  Processed {i:,} / {total:,} rows …")
 
-        if (idx + 1) % 500 == 0:
-            log.info(f"  Processed {idx + 1:,} / {len(df):,} rows …")
-
-    log.info(f"Extraction complete ({len(results):,} rows)")
+    log.info(f"Extraction complete ({total:,} rows)")
 
     # ── Build output columns ──────────────────────────────────────────────────
     df[out_col] = [r.building_number if r.building_number else "" for r in results]
@@ -206,75 +205,82 @@ def process_excel(
     if add_method:
         df["BN_METHOD"]     = [r.method for r in results]
 
-    # ── Statistics ────────────────────────────────────────────────────────────
-    found        = sum(1 for r in results if r.building_number)
-    high_conf    = sum(1 for r in results if r.confidence >= 0.90)
-    med_conf     = sum(1 for r in results if 0.70 <= r.confidence < 0.90)
-    low_conf     = sum(1 for r in results if 0.0 < r.confidence < 0.70)
-    not_found    = sum(1 for r in results if not r.building_number)
+    # ── Statistics (single pass) ──────────────────────────────────────────────
+    found = high_conf = med_conf = low_conf = not_found = 0
+    for r in results:
+        if r.building_number:
+            found += 1
+            if r.confidence >= 0.90:
+                high_conf += 1
+            elif r.confidence >= 0.70:
+                med_conf += 1
+            else:
+                low_conf += 1
+        else:
+            not_found += 1
 
     log.info("─" * 55)
-    log.info(f"  Total rows         : {len(df):>8,}")
-    log.info(f"  Numbers found      : {found:>8,}  ({100*found/len(df):.1f}%)")
+    log.info(f"  Total rows         : {total:>8,}")
+    log.info(f"  Numbers found      : {found:>8,}  ({100*found/total:.1f}%)")
     log.info(f"  High confidence    : {high_conf:>8,}  (≥ 0.90)")
     log.info(f"  Medium confidence  : {med_conf:>8,}  (0.70–0.89)")
     log.info(f"  Low confidence     : {low_conf:>8,}  (< 0.70)")
     log.info(f"  Not found          : {not_found:>8,}")
     log.info("─" * 55)
 
-    # ── Write to Excel with styling ───────────────────────────────────────────
+    # ── Write to Excel with styling (single serialize pass) ───────────────────
     log.info(f"Writing: {output_path}")
 
-    df.to_excel(output_path, index=False, engine="openpyxl")
+    # Use ExcelWriter so we can apply openpyxl styling before the file is
+    # written — avoids a second load_workbook() round-trip.
+    with pd.ExcelWriter(output_path, engine="openpyxl") as writer:
+        df.to_excel(writer, index=False)
+        wb = writer.book
+        ws = wb.active
 
-    # Post-process: apply conditional formatting on BN_CONFIDENCE column
-    wb = openpyxl.load_workbook(output_path)
-    ws = wb.active
+        header = {cell.value: cell.column for cell in ws[1]}
 
-    header = {cell.value: cell.column for cell in ws[1]}
+        # Identify new columns
+        new_cols = [out_col]
+        if add_full_addr:  new_cols.append("FULL_ADDRESS")
+        if add_confidence: new_cols.append("BN_CONFIDENCE")
+        if add_lang:       new_cols.append("BN_LANG")
+        if add_method:     new_cols.append("BN_METHOD")
 
-    # Identify new columns
-    new_cols = [out_col]
-    if add_full_addr:  new_cols.append("FULL_ADDRESS")
-    if add_confidence: new_cols.append("BN_CONFIDENCE")
-    if add_lang:       new_cols.append("BN_LANG")
-    if add_method:     new_cols.append("BN_METHOD")
+        new_col_indices = [header[c] for c in new_cols if c in header]
+        _apply_header_style(ws, 1, new_col_indices)
 
-    new_col_indices = [header[c] for c in new_cols if c in header]
-    _apply_header_style(ws, 1, new_col_indices)
+        # Colour-code confidence column
+        if add_confidence and "BN_CONFIDENCE" in header:
+            conf_col = header["BN_CONFIDENCE"]
+            for row_idx in range(2, ws.max_row + 1):
+                cell = ws.cell(row=row_idx, column=conf_col)
+                try:
+                    conf_val = float(cell.value) if cell.value not in (None, "") else 0.0
+                except (ValueError, TypeError):
+                    conf_val = 0.0
+                cell.fill = _confidence_fill(conf_val)
 
-    # Colour-code confidence column
-    if add_confidence and "BN_CONFIDENCE" in header:
-        conf_col = header["BN_CONFIDENCE"]
-        for row_idx in range(2, ws.max_row + 1):
-            cell = ws.cell(row=row_idx, column=conf_col)
-            try:
-                conf_val = float(cell.value) if cell.value != "" else 0.0
-            except (ValueError, TypeError):
-                conf_val = 0.0
-            cell.fill = _confidence_fill(conf_val)
+        # Colour-code BUILDING_NUMBER column: highlight empty cells
+        if out_col in header:
+            bn_col = header[out_col]
+            empty_fill = PatternFill(start_color="FFD7D7", end_color="FFD7D7", fill_type="solid")
+            found_fill = PatternFill(start_color="EBF5EB", end_color="EBF5EB", fill_type="solid")
+            for row_idx in range(2, ws.max_row + 1):
+                cell = ws.cell(row=row_idx, column=bn_col)
+                cell.fill = found_fill if cell.value else empty_fill
+                cell.font = Font(bold=True, name="Calibri", size=11)
+                cell.alignment = Alignment(horizontal="center")
 
-    # Colour-code BUILDING_NUMBER column: highlight empty cells
-    if out_col in header:
-        bn_col = header[out_col]
-        empty_fill = PatternFill(start_color="FFD7D7", end_color="FFD7D7", fill_type="solid")
-        found_fill = PatternFill(start_color="EBF5EB", end_color="EBF5EB", fill_type="solid")
-        for row_idx in range(2, ws.max_row + 1):
-            cell = ws.cell(row=row_idx, column=bn_col)
-            cell.fill = found_fill if cell.value else empty_fill
-            cell.font = Font(bold=True, name="Calibri", size=11)
-            cell.alignment = Alignment(horizontal="center")
+        # Auto-fit column widths (approximate)
+        for col_cells in ws.columns:
+            max_len = max((len(str(c.value)) if c.value else 0) for c in col_cells)
+            col_letter = get_column_letter(col_cells[0].column)
+            ws.column_dimensions[col_letter].width = min(max_len + 4, 50)
 
-    # Auto-fit column widths (approximate)
-    for col_cells in ws.columns:
-        max_len = max((len(str(c.value)) if c.value else 0) for c in col_cells)
-        col_letter = get_column_letter(col_cells[0].column)
-        ws.column_dimensions[col_letter].width = min(max_len + 4, 50)
+        # Freeze header row
+        ws.freeze_panes = "A2"
 
-    # Freeze header row
-    ws.freeze_panes = "A2"
-
-    wb.save(output_path)
     log.info(f"Done → {output_path}")
 
     return df

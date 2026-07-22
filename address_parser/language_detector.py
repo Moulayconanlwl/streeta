@@ -8,6 +8,7 @@ from .abbrevs.multilingual import MASTER_LOOKUP
 RE_CYRILLIC  = re.compile(r"[\u0400-\u04FF]")
 RE_ARABIC_SC = re.compile(r"[\u0600-\u06FF\u0750-\u077F]")
 RE_HEBREW_SC = re.compile(r"[\u0590-\u05FF]")
+RE_GREEK_SC  = re.compile(r"[\u0370-\u03FF\u1F00-\u1FFF]")   # basic + extended Greek
 RE_CJK       = re.compile(r"[\u4E00-\u9FFF\u3400-\u4DBF\uF900-\uFAFF]")
 RE_KOREAN    = re.compile(r"[\uAC00-\uD7AF\u1100-\u11FF]")
 RE_JAPANESE  = re.compile(r"[\u3040-\u30FF]")
@@ -35,6 +36,8 @@ def detect_number_position(address):
         return {"position": "first",   "lang_code": "AR", "confidence": 0.85, "method": "Arabic script"}
     if RE_HEBREW_SC.search(addr):
         return {"position": "first",   "lang_code": "HE", "confidence": 0.85, "method": "Hebrew script"}
+    if RE_GREEK_SC.search(addr):
+        return {"position": "first",   "lang_code": "GR", "confidence": 0.85, "method": "Greek script"}
     if RE_CYRILLIC.search(addr):
         return {"position": "last",    "lang_code": "RU", "confidence": 0.85, "method": "Cyrillic script"}
 

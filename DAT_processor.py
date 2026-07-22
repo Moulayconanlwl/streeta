@@ -99,7 +99,7 @@ def process_dat(
     # Write output
     write_dat_file(out_rows, output_path)
 
-    print(f"Done → {output_path}")
+    print(f"Done -> {output_path}")
     return output_path
 
 

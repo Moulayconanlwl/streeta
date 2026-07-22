@@ -22,6 +22,10 @@ from .patterns import (
 )
 from .language_detector import detect_number_position
 
+# Pre-compiled helpers used during pre-processing
+_RE_BR_THOUSANDS = re.compile(r"(\d)\.(\d{3})(?!\d)")   # 14.261 → 14261
+_RE_AU_UNIT      = re.compile(r"\b\d+/(?=\d+-\d+)")      # 4/26-32 → 26-32
+
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Result object
@@ -60,19 +64,39 @@ def _normalize_number(raw: str) -> str:
 
 def _mask_blocked_patterns(text: str) -> str:
     """
-    Mask (do not remove) floor numbers / PO Box / ordinals with spaces.
+    Mask (do not remove) floor numbers / PO Box / SG units / ordinals with spaces.
 
     This keeps character positions aligned with the original LN3+LN4 string.
     """
-    from .patterns import RE_FLOOR, RE_POBOX, RE_ORDINAL
+    from .patterns import RE_FLOOR, RE_POBOX, RE_ORDINAL, RE_SG_UNIT
 
     def _mask(regex, s):
         return regex.sub(lambda m: " " * len(m.group(0)), s)
 
+    # Singapore #XX-YY unit notation must be masked BEFORE inline-No runs,
+    # otherwise the # triggers the inline-No pattern on the unit number.
+    text = _mask(RE_SG_UNIT, text)
     text = _mask(RE_FLOOR, text)
     text = _mask(RE_POBOX, text)
     text = _mask(RE_ORDINAL, text)
     return text
+
+
+def _make_result(raw_concat: str, lead_offset: int,
+                 num: str, m, confidence: float,
+                 lang: Optional[str], pos: str, method: str,
+                 notes: list = None) -> ExtractionResult:
+    """Build an ExtractionResult from a regex match on the stripped work string."""
+    return ExtractionResult(
+        raw_address=raw_concat,
+        building_number=num,
+        number_index=lead_offset + m.start(1),
+        confidence=confidence,
+        lang_code=lang,
+        number_position=pos,
+        method=method,
+        notes=notes or [],
+    )
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -86,7 +110,7 @@ class InternationalBuildingNumberExtractor:
 
     def extract(self, addr_ln3: str, addr_ln4: str = "") -> ExtractionResult:
 
-        # ── 0. Build concatenated Omega address ───────────────────────────
+        # ── 0. Build concatenated address ────────────────────────────────
         parts = [_clean(addr_ln3 or ""), _clean(addr_ln4 or "")]
         parts = [p for p in parts if p]
         raw_concat = " ".join(parts)
@@ -102,7 +126,16 @@ class InternationalBuildingNumberExtractor:
                 method="empty input",
             )
 
-        # Mask patterns but keep indices
+        # ── 0a. Pre-processing: normalize known encoding artefacts ────────
+        # Brazilian/European thousands separator: 14.261 → 14261
+        # (only collapses \d.\d{3} — won't touch decimal fractions)
+        raw_concat = _RE_BR_THOUSANDS.sub(r"\1\2", raw_concat)
+
+        # Australian unit prefix: "4/26-32 Lake St" → "26-32 Lake St"
+        # Strips "unit/" when followed by a numeric range, preserving the range.
+        raw_concat = _RE_AU_UNIT.sub("", raw_concat)
+
+        # Mask floor/PO-box/ordinals but keep character positions aligned
         masked = _mask_blocked_patterns(raw_concat)
 
         # Allow regex matching from first meaningful char
@@ -110,103 +143,119 @@ class InternationalBuildingNumberExtractor:
         lead_offset = len(masked) - len(stripped)
         work = stripped
 
-        # Helper to build result safely
-        def _result(num, m, confidence, lang, pos, method, notes=None):
-            return ExtractionResult(
-                raw_address=raw_concat,
-                building_number=num,
-                number_index=lead_offset + m.start(1),
-                confidence=confidence,
-                lang_code=lang,
-                number_position=pos,
-                method=method,
-                notes=notes or [],
-            )
+        # Shorthand that binds raw_concat and lead_offset for this call
+        def R(num, m, conf, lang, pos, method, notes=None):
+            return _make_result(raw_concat, lead_offset, num, m, conf, lang, pos, method, notes)
 
-        # ── 1. Inline No / nº / nr / # ────────────────────────────────────
+        # ── 1. Inline No / nº / nr / # ───────────────────────────────────
         m = RE_INLINE_NO.search(work)
         if m:
-            return _result(
-                _normalize_number(m.group(1)), m,
-                0.97, None, "inline",
-                "inline No./nº/nr. pattern"
-            )
+            return R(_normalize_number(m.group(1)), m,
+                     0.97, None, "inline", "inline No./nº/nr. pattern")
 
-        # ── 2. After-comma ────────────────────────────────────────────────
+        # ── 2. After-comma ───────────────────────────────────────────────
         m = RE_AFTER_COMMA.search(work)
         if m:
-            return _result(
-                _normalize_number(m.group(1)), m,
-                0.93, None, "after_comma",
-                "after-comma number pattern"
-            )
+            return R(_normalize_number(m.group(1)), m,
+                     0.93, None, "after_comma", "after-comma number pattern")
 
-        # ── 3. Russian дом ────────────────────────────────────────────────
+        # ── 3. Russian дом ───────────────────────────────────────────────
         m = RE_RU_DOM.search(work)
         if m:
-            return _result(
-                _normalize_number(m.group(1)), m,
-                0.96, "RU", "last",
-                "Russian dom (д./дом) indicator"
-            )
+            return R(_normalize_number(m.group(1)), m,
+                     0.96, "RU", "last", "Russian dom (д./дом) indicator")
 
-        # ── 4. JP / CJK / KO ───────────────────────────────────────────────
+        # ── 4. Japanese / CJK / Korean ───────────────────────────────────
         m = RE_JP_CHOME.search(work)
         if m:
             num = f"{m.group(1)}-{m.group(2)}-{m.group(3)}"
-            return _result(num, m, 0.95, "JP", "complex", "Japanese chome-ban-go")
+            return R(num, m, 0.95, "JP", "complex", "Japanese chome-ban-go")
 
         m = RE_JP_SIMPLE.search(work)
         if m:
             num = f"{m.group(1)}-{m.group(2)}"
-            return _result(num, m, 0.93, "JP", "complex", "Japanese ban-go")
+            return R(num, m, 0.93, "JP", "complex", "Japanese ban-go")
 
         m = RE_ZH_NUMBER.search(work)
         if m:
-            return _result(m.group(1), m, 0.90, "ZH", "complex", "Chinese 号 indicator")
+            return R(m.group(1), m, 0.90, "ZH", "complex", "Chinese 号 indicator")
 
         m = RE_KO_NUMBER.search(work)
         if m:
-            return _result(m.group(1), m, 0.90, "KO", "complex", "Korean address indicator")
+            return R(m.group(1), m, 0.90, "KO", "complex", "Korean address indicator")
 
-        # ── 5. Language detection ──────────────────────────────────────────
+        # ── 5. Language detection ─────────────────────────────────────────
         detection = detect_number_position(work)
-        position = detection["position"]
-        lang = detection["lang_code"]
+        position  = detection["position"]
+        lang      = detection["lang_code"]
 
-        # ── 5a. Number-first ───────────────────────────────────────────────
+        # ── 5a. Number-first ──────────────────────────────────────────────
         if position == "first":
             m = RE_NUMBER_FIRST.match(work)
             if m:
-                return _result(
-                    _normalize_number(m.group(1)), m,
-                    0.95, lang, "first",
-                    f"number-first ({detection['method']})"
-                )
-
-        # ── 5b. Number-last ────────────────────────────────────────────────
-        if position in ("last", "unknown"):
+                return R(_normalize_number(m.group(1)), m,
+                         0.95, lang, "first",
+                         f"number-first ({detection['method']})")
+            # Language said "first" but no leading number found — the
+            # detection may be wrong (e.g. a French suffix keyword in a
+            # German-style address).  Try number-last before falling back.
             m = RE_NUMBER_LAST.search(work)
             if m:
-                return _result(
-                    _normalize_number(m.group(1)), m,
-                    0.90 if position == "last" else 0.72,
-                    lang, "last",
-                    f"number-last ({detection['method']})"
-                )
+                return R(_normalize_number(m.group(1)), m,
+                         0.72, lang, "last",
+                         f"number-last cross-fallback (expected first, {detection['method']})")
 
-        # ── 6. Fallback ────────────────────────────────────────────────────
+        # ── 5b. Number-last ───────────────────────────────────────────────
+        elif position == "last":
+            m = RE_NUMBER_LAST.search(work)
+            if m:
+                return R(_normalize_number(m.group(1)), m,
+                         0.90, lang, "last",
+                         f"number-last ({detection['method']})")
+            # Symmetric cross-fallback: try number-first if trailing match
+            # failed (e.g. "12 Hauptstraße" with a German address).
+            m = RE_NUMBER_FIRST.match(work)
+            if m:
+                return R(_normalize_number(m.group(1)), m,
+                         0.72, lang, "first",
+                         f"number-first cross-fallback (expected last, {detection['method']})")
+
+        # ── 5c. Unknown position ──────────────────────────────────────────
+        elif position == "unknown":
+            m = RE_NUMBER_LAST.search(work)
+            if m:
+                return R(_normalize_number(m.group(1)), m,
+                         0.72, lang, "last",
+                         f"number-last ({detection['method']})")
+
+        # ── 5d. Complex script residual (CJK/JP/KO without specific marker)
+        elif position == "complex":
+            # Specific Asian patterns (pass 4) already ran; this is a
+            # mixed or unusual format.  Try trailing number first (most
+            # common in East-Asian street systems), then leading.
+            m = RE_NUMBER_LAST.search(work)
+            if m:
+                return R(_normalize_number(m.group(1)), m,
+                         0.65, lang, "last",
+                         f"complex script residual — number-last ({detection['method']})")
+            m = RE_NUMBER_FIRST.match(work)
+            if m:
+                return R(_normalize_number(m.group(1)), m,
+                         0.65, lang, "first",
+                         f"complex script residual — number-first ({detection['method']})")
+
+        # ── 6. Fallback — any isolated number ─────────────────────────────
         iters = list(RE_FALLBACK.finditer(work))
         if iters:
             pick = iters[0]
-            return _result(
-                pick.group(1), pick,
+            return R(
+                _normalize_number(pick.group(1)), pick,
                 0.45, lang, "fallback",
                 "last-resort isolated number",
-                ["Low confidence — multiple numbers found"] if len(iters) > 1 else []
+                ["Low confidence — multiple numbers found"] if len(iters) > 1 else [],
             )
 
-        # ── 7. Not found ───────────────────────────────────────────────────
+        # ── 7. Not found ──────────────────────────────────────────────────
         return ExtractionResult(
             raw_address=raw_concat,
             building_number=None,

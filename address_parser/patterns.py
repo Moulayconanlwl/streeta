@@ -3,26 +3,43 @@
 
 import re
 
+# ── Shared: optional No./nº/nr./#  prefix fragment ───────────────────────
+# Used in every pattern that needs to optionally skip an explicit number
+# indicator before the digits.  Centralised here so changes propagate to all
+# patterns automatically.
+_NP = r"(?:no\.?\s*|n[°º\.:]?\s*|nr\.?\s*|n\xfam\.?\s*|n\xba\.?\s*|num\.?\s*|#\s*)"
+
+# ── Shared: compound building number body ────────────────────────────────
+# Matches:  12  12A  12-14  12/14  12 1/2  12bis  12ter  12A/B
+# Letter suffix:
+#   - directly attached (no space): any letter — "12A", "86D"
+#   - space-separated: only NON-directional — "12 B" yes, "12 W" no
+_NUM_BODY = (
+    r"(\d+"
+    r"(?:\s*[-/]\s*\d+[a-zA-Z]?)?"                          # range: 12-14, 12/B
+    r"(?:\s*(?:bis|ter|quater|quinquies|tris))?"             # French suffixes
+    r"(?:[a-zA-Z](?!\w)|\s+(?![NSEWOnsew](?:\s|$))[a-zA-Z](?!\w))?"  # letter suffix, not US cardinal
+    r"(?:\s+1/2)?"                                           # half-number: 12 1/2
+    r")"
+)
+
 # ── PATTERN 1: Optional No./nº prefix normalizer ─────────────────────────
 RE_NO_PREFIX = re.compile(
-    r"^(?:n[°º\.:]?\s*|no\.?\s*|num\.?\s*|nr\.?\s*|n\xfam\.?\s*|n\xba\.?\s*|#\s*)",
+    r"^" + _NP,
     re.IGNORECASE | re.UNICODE,
 )
 
 # ── PATTERN 2: Number-first (EN/FR/NL/AR/GR/HE/IN) ───────────────────────
 # Handles: "12", "12A", "12bis", "12-14", "12 1/2", "No.5", "N°12"
 RE_NUMBER_FIRST = re.compile(
-    r"^(?:n[°º\.:]?\s*|no\.?\s*|num\.?\s*|nr\.?\s*|n\xfam\.?\s*|n\xba\.?\s*|#\s*)?"
-    r"(\d+(?:\s*[-/]\s*\d+)?(?:\s*(?:bis|ter|quater|quinquies|tris))?(?:\s*[a-zA-Z](?!\w))?(?:\s+1/2)?)"
-    r"(?=[\s,\-/]|$)",
+    r"^" + _NP + r"?" + _NUM_BODY + r"(?=[\s,\-/]|$)",
     re.IGNORECASE | re.UNICODE,
 )
 
 # ── PATTERN 3: Number-last (DE/IT/ES/PT/Nordic/RU/PL/HU/RO) ─────────────
 # Handles: "Via Roma 10", "Hauptstr. 12A", "Calle Mayor, 5", "utca 5/A"
 RE_NUMBER_LAST = re.compile(
-    r"(?:^|[\s,]+)"
-    r"(?:no\.?\s*|n[°º\.:]?\s*|nr\.?\s*|n\xfam\.?\s*|n\xba\.?\s*|#\s*)?"
+    r"(?:^|[\s,]+)" + _NP + r"?" +
     r"(\d+(?:\s*[-/]\s*\d+[a-zA-Z]?)?(?:\s*[a-zA-Z](?!\w))?(?:\s*[-/]\s*[a-zA-Z])?)"
     r"\s*$",
     re.IGNORECASE | re.UNICODE,
@@ -30,8 +47,9 @@ RE_NUMBER_LAST = re.compile(
 
 # ── PATTERN 4: Inline No./nº/nr./#  anywhere in string ───────────────────
 # Handles: "Atatürk Cad. No:5", "Park Lane, nr. 23", "Beyoğlu No.12A"
+# Note: the # branch is kept but Singapore #XX-YY units are masked first.
 RE_INLINE_NO = re.compile(
-    r"(?:no\.?\s*|n[°º\.:]?\s*|nr\.?\s*|n\xfam\.?\s*|n\xba\.?\s*|num\.?\s*|#\s*)"
+    _NP +
     r"(\d+(?:\s*[-/]\s*\d+[a-zA-Z]?)?(?:\s*[a-zA-Z](?!\w))?)",
     re.IGNORECASE | re.UNICODE,
 )
@@ -39,7 +57,7 @@ RE_INLINE_NO = re.compile(
 # ── PATTERN 5: After-comma  (PT/BR/IT mixed formats) ─────────────────────
 # Handles: "Rua das Flores, 123", "Via Roma, 10 int. 5"
 RE_AFTER_COMMA = re.compile(
-    r",\s*(?:no\.?\s*|n[°º\.:]?\s*|nr\.?\s*|n\xfam\.?\s*|n\xba\.?\s*|#\s*)?"
+    r",\s*" + _NP + r"?" +
     r"(\d+(?:\s*[-/]\s*\d+[a-zA-Z]?)?(?:\s*[a-zA-Z](?!\w))?)",
     re.IGNORECASE | re.UNICODE,
 )
@@ -60,27 +78,68 @@ RE_RU_DOM = re.compile(
     re.IGNORECASE | re.UNICODE,
 )
 
-# ── PATTERN 10: Fallback — any isolated number ───────────────────────────
-RE_FALLBACK = re.compile(r"(?<![a-zA-Z\d])(\d+[a-zA-Z]?)(?!\d)", re.IGNORECASE | re.UNICODE)
+# ── PATTERN 10: Fallback — any isolated (possibly compound) number ────────
+# Captures:  12  12A  12-14  12/14  (last resort, low confidence)
+RE_FALLBACK = re.compile(
+    r"(?<![a-zA-Z\d])"
+    r"(\d+(?:\s*[-/]\s*\d+[a-zA-Z]?)?(?:\s*[a-zA-Z](?!\w))?)"
+    r"(?!\d)",
+    re.IGNORECASE | re.UNICODE,
+)
 
-# --- BLOCKED PATTERNS -----------------------------------------------------
+# ─────────────────────────────────────────────────────────────────────────────
+# BLOCKED / MASKED PATTERNS
+# Matched text is replaced with spaces of equal length, keeping character
+# positions aligned with the original raw_concat string.
+# ─────────────────────────────────────────────────────────────────────────────
 
-# Floor numbers / levels / ordinals
+# ── Floor keyword sets ────────────────────────────────────────────────────
+# _FKW_POST: floor keyword that follows the digit  ("3 andar", "4° étage")
+_FKW_POST = (
+    r"(?:etg|[eé]tage|piso|piano|andar|pavimentos?|pavs?|kat|og|stock"
+    r"|floor|level|planta|[Ff]\.?)"
+)
+# _FKW_PRE: floor/unit keyword that precedes the digit ("Level 27", "Suite 101")
+# block/blk: SG/MY "Blk 4" and UK/IE "Block 3" are unit designators, not street numbers
+_FKW_PRE = (
+    r"(?:level|floor|[eé]tage|piso|piano|andar|pavimento|pav|kat|og|stock"
+    r"|planta|suite|sala|conj|block|blk)"
+)
+
 RE_FLOOR = re.compile(
-    r"\b(\d+(st|nd|rd|th)|\d+\s*(etg|étage|etage|piso|piano|andar|kat|og|stock|floor|level))\b",
-    re.IGNORECASE
+    r"(?:"
+    # digit THEN keyword  ─ existing forms
+    # No \s* before ordinal suffix: "1st"/"2nd"/"3rd" — never "553 St" (St = Saint/Street)
+    # Optional trailing keyword: "3rd Floor", "7th Floor" masked as one unit
+    r"\b\d+(?:st|nd|rd|th)\b(?:\s+" + _FKW_PRE + r"s?\b)?"
+    r"|\b\d+[°º.]?\s*(?:(?:ao|a)\s+\d+\s*)?" + _FKW_POST + r"\b"  # 3 andar / 4 ao 10 Pavs.
+    r"|\b\d+[°º]"                                         # bare ordinal degree: 4°, 17°
+    # keyword THEN digit  ─ NEW: catches Level 27, Suite 101, Piso 4, Level 5&6, Blk 4
+    r"|\b" + _FKW_PRE + r"s?\.?\s+\d+[\w&/-]*"
+    # XF floor notation  ─ NEW: catches 8/F, 24/F., 14/F
+    r"|\b\d+\s*/\s*[Ff]\.?"
+    r")",
+    re.IGNORECASE | re.UNICODE,
 )
 
-# PO Box / BP / Apartado / Casilla / Postfach
+# ── PO Box / postal box indicators ───────────────────────────────────────
+# FIX: catch "P O Box" (spaces between letters) and mask ALL digit groups
+# after the keyword, including hyphenated ones like "PO BOX 11-2172".
 RE_POBOX = re.compile(
-    r"\b(po\s*box|p\.?o\.?\s*box|bp|boite\s+postale|apartado|casilla|postfach)\s*\d+",
-    re.IGNORECASE
+    r"\b(?:p\.?\s*o\.?\s*box|po\s*box|bp|bo[iî]te\s+postale"
+    r"|apartado|casilla|postfach|caixa\s+postal)"
+    r"(?:[\s\-]+\d+)+",
+    re.IGNORECASE | re.UNICODE,
 )
 
+# ── Singapore / Malaysia  #XX-YY  floor-unit notation ───────────────────
+# NEW: "#26-01", "# 09-06", "#01-02C", "#15-01" etc.
+# Allow optional space after '#' (some addresses use "# 09-06").
+# These are NEVER street numbers; they encode floor-unit in SG/MY addresses.
+RE_SG_UNIT = re.compile(r"#\s*\d{1,3}-\d+[A-Za-z]?", re.UNICODE)
 
-
-# Ordinals (1er, 2eme, 3ème, 4th…)
+# ── Ordinals (1er, 2eme, 3ème …) ─────────────────────────────────────────
 RE_ORDINAL = re.compile(
-    r"\b\d+(er|eme|ème|e|st|nd|rd|th)\b",
-    re.IGNORECASE
+    r"\b\d+(?:er|eme|ème|e|st|nd|rd|th)\b",
+    re.IGNORECASE,
 )
