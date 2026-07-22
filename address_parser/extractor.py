@@ -153,6 +153,20 @@ class InternationalBuildingNumberExtractor:
             return R(_normalize_number(m.group(1)), m,
                      0.97, None, "inline", "inline No./nº/nr. pattern")
 
+        # ── 1a. Early language/position detection ────────────────────────
+        # Detected BEFORE the after-comma pass so that English/French-style
+        # "number-first" addresses (e.g. "1 Scott Place, 2 Hardman Street")
+        # aren't hijacked by a comma-separated number later in the string.
+        # PT/BR/IT/ES "after-comma" addresses are still detected as "last"
+        # here, so they fall through to pass 2 unaffected.
+        _early_detection = detect_number_position(work)
+        if _early_detection["position"] == "first":
+            m = RE_NUMBER_FIRST.match(work)
+            if m:
+                return R(_normalize_number(m.group(1)), m,
+                         0.95, _early_detection["lang_code"], "first",
+                         f"number-first ({_early_detection['method']})")
+
         # ── 2. After-comma ───────────────────────────────────────────────
         m = RE_AFTER_COMMA.search(work)
         if m:

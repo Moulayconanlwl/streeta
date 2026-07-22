@@ -101,10 +101,20 @@ _FKW_POST = (
 )
 # _FKW_PRE: floor/unit keyword that precedes the digit ("Level 27", "Suite 101")
 # block/blk: SG/MY "Blk 4" and UK/IE "Block 3" are unit designators, not street numbers
+# NOTE: conj/sala deliberately excluded here — they are handled exclusively by
+# _FKW_PRE_LIST below (which also matches a single number), to avoid the
+# single-number alternative winning over the list alternative in RE_FLOOR.
 _FKW_PRE = (
     r"(?:level|floor|[eé]tage|piso|piano|andar|pavimento|pav|kat|og|stock"
-    r"|planta|suite|sala|conj|block|blk)"
+    r"|planta|suite|block|blk)"
 )
+# _FKW_PRE_LIST: keywords known to introduce a run of MULTIPLE suite/room
+# numbers in Brazilian addresses, e.g. "CONJ 1401 1402 1403 1404".
+# Deliberately narrower than _FKW_PRE — "Level"/"Floor"/"Block" always take
+# exactly ONE number, and greedily consuming extra numbers after them would
+# swallow a genuine street number that happens to follow (e.g. "Level 33 1
+# O'Connell Street" — the "1" is the street number, not part of a list).
+_FKW_PRE_LIST = r"(?:conj|sala)"
 
 RE_FLOOR = re.compile(
     r"(?:"
@@ -115,9 +125,16 @@ RE_FLOOR = re.compile(
     r"|\b\d+[°º.]?\s*(?:(?:ao|a)\s+\d+\s*)?" + _FKW_POST + r"\b"  # 3 andar / 4 ao 10 Pavs.
     r"|\b\d+[°º]"                                         # bare ordinal degree: 4°, 17°
     # keyword THEN digit  ─ NEW: catches Level 27, Suite 101, Piso 4, Level 5&6, Blk 4
+    # Single-number form: exactly one digit group after the keyword.
     r"|\b" + _FKW_PRE + r"s?\.?\s+\d+[\w&/-]*"
+    # List form: CONJ/SALA specifically may introduce a run of several
+    # suite/room numbers, e.g. "CONJ 1401 1402 1403 1404".
+    r"|\b" + _FKW_PRE_LIST + r"s?\.?\s+\d+[\w&/-]*(?:\s+\d+[\w&/-]*)*"
     # XF floor notation  ─ NEW: catches 8/F, 24/F., 14/F
     r"|\b\d+\s*/\s*[Ff]\.?"
+    # French "La Défense N" business-district sector code  ─ NEW
+    # Always a 1-2 digit sector number, never a street number (Paris convention).
+    r"|\bla\s+d[ée]fense\s*\d+\b"
     r")",
     re.IGNORECASE | re.UNICODE,
 )
